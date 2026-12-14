@@ -1,6 +1,6 @@
 # Multiplayer
 
-[Where a patch runs](#where-a-patch-runs) / [IsHost](#ishost) / [Extra data](#sharing-extra-data) / [SyncToServer](#synctoserver) / [Players](#players) / [ToServer](#toserver) / [ToClient](#toclient) / [ToAllClients](#toallclients)
+[Where a patch runs](#where-a-patch-runs) / [IsHost](#ishost) / [Extra data](#sharing-extra-data) / [SyncToServer](#synctoserver) / [Keeping RNG consistent](#keeping-rng-consistent) / [Players](#players) / [ToServer](#toserver) / [ToClient](#toclient) / [ToAllClients](#toallclients)
 
 ## Where a patch runs
 
@@ -117,6 +117,52 @@ static void refillStamina(Player& player) {
 ```
 
 Call it after changing the variables you want to sync. If you change three variables in the same struct, you only need to call it once. `SyncToServer` returns `false` if the update couldn't be submitted, e.g. if you passed a [local attachment](#local) or kept a handle from a previous connection. Get the attachment again after reconnecting.
+
+### Keeping RNG consistent
+
+Suppose I wanted to give each player between 1 and 6 fire resistance the first time they sit at a bonfire. If I rolled for Alice on my end and you rolled for her on yours, I could get 4 and you could get 2. Even if we used the same seed, I might've already rolled for Bob.
+
+[Bonfire::Rest](https://github.com/NotestQ/Acolyte/wiki/Patches#bonfirerest) only runs on the server, so we'll roll there and sync the result. You can use this example on its own with the [same setup as FireCap](https://github.com/NotestQ/Acolyte/wiki/SDK#building-your-first-mod).
+
+```cpp
+#include <Acolyte/net.h>
+#include <Acolyte/patches.h>
+#include <random>
+
+struct [[acolyte::extra("CampfireLuck.Resistance", Save)]] Resistance {
+    int fire = 0; // We can't roll a 0, so we know we haven't rolled yet
+};
+
+[[acolyte::patch(Bonfire::Rest, Postfix)]]
+static void rollFireResistance(Player& player, bool started) {
+    if (!started) return; // Another mod might've prevented the player from sitting down
+
+    auto resistance = sdk::ExtraData::Attach<Resistance>(&player);
+    if (resistance->fire != 0) return; // Already rolled for this player
+
+    static std::mt19937 random(std::random_device{}());
+    std::uniform_int_distribution<int> roll(1, 6);
+    resistance->fire = roll(random);
+    sdk::Net::SyncToServer(resistance); // We're on the server, so this sends the result to the clients
+}
+
+static int getFireResistance(Player& player) {
+    auto resistance = sdk::ExtraData::Find<Resistance>(&player);
+    if (!resistance) return 0; // Haven't sat down yet or haven't received the roll
+    return resistance->fire;
+}
+
+[[acolyte::patch(Player::ApplyDamage, Prefix)]]
+static void resistFire(Player& player, DamageType type, int& amount) {
+    if (type != DAMAGE_FIRE) return;
+    amount -= getFireResistance(player);
+    if (amount < 0) amount = 0;
+}
+```
+
+If the server rolled 4 for Alice, everyone gets 4 for Alice. [Player::ApplyDamage](https://github.com/NotestQ/Acolyte/wiki/Patches#playerapplydamage) runs on her computer. E.g. a hit that would've dealt 7 fire damage deals 3 once she receives the roll. Until then she takes the full 7. If I wanted to show her resistance on my end I'd use `getFireResistance(hud.player)` when [drawing her HUD](https://github.com/NotestQ/Acolyte/wiki/SDK#draw-a-player-hud).
+
+If Alice reconnects she'll still have 4. [Save](#save) keeps it when loading a saved run as well. Starting a new run with the same seed can give her a different amount since we're using our own random number generator. If you wanted to reroll every time she sits down, remove the check for `resistance->fire != 0`.
 
 ### Spending stamina on a custom roll
 
